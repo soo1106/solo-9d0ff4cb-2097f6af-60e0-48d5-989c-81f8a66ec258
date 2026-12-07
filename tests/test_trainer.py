@@ -6,9 +6,11 @@ Run with:  PYTHONPATH=<repo>/app python3 -m unittest discover -s tests -v
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -358,6 +360,326 @@ class ApiTests(unittest.TestCase):
     def test_invalid_json_body(self) -> None:
         r = self.client.post("/api/batches", data="nope", content_type="text/plain")
         self.assertEqual(r.status_code, 400)
+
+
+class ModelTokenCacheTests(unittest.TestCase):
+    """Change-marker / model-reading cache behaviour."""
+
+    def tearDown(self) -> None:
+        if getattr(self, "t", None) is not None:
+            self.t.stop()
+
+    def test_no_token_returns_full_original_shape(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        snap = self.t.state_snapshot()
+        for key in (
+            "model", "settings", "worker", "projection", "stats",
+            "batches", "swaps", "latest_batch", "latest_swap",
+        ):
+            self.assertIn(key, snap)
+        model = snap["model"]
+        for key in (
+            "weight_matrix", "momentum_matrix", "bias_vector",
+            "momentum_bias_vector", "class_rows", "version", "classes",
+        ):
+            self.assertIn(key, model)
+        self.assertFalse(snap["model_reused"])
+        self.assertTrue(snap["model_token"])
+
+    def test_unknown_token_returns_full_snapshot(self) -> None:
+        self.t = make_trainer()
+        snap = self.t.state_snapshot(client_token="deadbeef:999")
+        self.assertFalse(snap["model_reused"])
+        self.assertIn("model", snap)
+        self.assertEqual(snap["model_token"], snap["model"]["token"])
+
+    def test_hit_skips_model_payload_and_skips_reading_computation(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        full = self.t.state_snapshot()
+        token = full["model_token"]
+
+        # A second call with the current token must not build any reading.
+        with mock.patch.object(
+            self.t, "_build_model_reading", side_effect=AssertionError(
+                "model reading must not be recomputed on a cache hit"
+            )
+        ):
+            hit = self.t.state_snapshot(client_token=token)
+
+        self.assertTrue(hit["model_reused"])
+        self.assertNotIn("model", hit)
+        self.assertEqual(hit["model_token"], token)
+        # Lightweight sections are still present and fresh.
+        for key in ("worker", "stats", "batches", "swaps", "projection"):
+            self.assertIn(key, hit)
+
+    def test_queue_only_change_is_visible_on_hit_without_new_model(self) -> None:
+        self.t = make_trainer(default_delay_ms=500.0)
+        token = self.t.state_snapshot()["model_token"]
+
+        info, err = self.t.submit_batch(
+            [[0.1, 0.2, 0.3]], ["a"], delay_ms=500
+        )
+        self.assertIsNone(err)
+        # While the batch is still queued/running, the model is unchanged:
+        # the hit response reflects queue state but carries no parameters.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            hit = self.t.state_snapshot(client_token=token)
+            if hit["worker"]["pending_count"] > 0 or hit["worker"]["busy"]:
+                break
+            time.sleep(0.01)
+        self.assertTrue(hit["model_reused"])
+        self.assertNotIn("model", hit)
+        self.assertTrue(hit["worker"]["busy"] or hit["worker"]["pending_count"])
+        ids = [j["id"] for j in hit["worker"]["pending_jobs"]]
+        if not hit["worker"]["busy"]:
+            self.assertIn(info["id"], ids)
+
+        self.t.wait_until_idle(timeout=15)
+        # After the update the old token is stale: a full new model arrives.
+        after = self.t.state_snapshot(client_token=token)
+        self.assertFalse(after["model_reused"])
+        self.assertIn("model", after)
+        self.assertNotEqual(after["model_token"], token)
+        # And the new token immediately starts hitting again.
+        hit2 = self.t.state_snapshot(client_token=after["model_token"])
+        self.assertTrue(hit2["model_reused"])
+        self.assertNotIn("model", hit2)
+
+    def test_training_update_forces_full_new_model(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        token1 = self.t.state_snapshot()["model_token"]
+        info, err = self.t.submit_batch([[1.0, 0.0, 0.0]], ["a"])
+        self.assertIsNone(err)
+        self.t.wait_for_job(info["id"], timeout=10)
+
+        snap = self.t.state_snapshot(client_token=token1)
+        self.assertFalse(snap["model_reused"])
+        self.assertIn("model", snap)
+        self.assertEqual(snap["model_token"], snap["model"]["token"])
+        # Parameters actually changed from the all-zero initial model.
+        self.assertTrue(
+            np.any(np.array(snap["model"]["weight_matrix"]) != 0.0)
+        )
+        self.assertEqual(snap["stats"]["param_updates_applied"], 1)
+
+    def test_swap_forces_full_new_model(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        token1 = self.t.state_snapshot()["model_token"]
+        swap, err = self.t.submit_swap(["a", "b", "c", "d"])
+        self.assertIsNone(err)
+        self.t.wait_for_job(swap["id"], timeout=10)
+
+        snap = self.t.state_snapshot(client_token=token1)
+        self.assertFalse(snap["model_reused"])
+        self.assertEqual(snap["model"]["classes"], ["a", "b", "c", "d"])
+        self.assertEqual(snap["model"]["version"], 2)
+        self.assertNotEqual(snap["model_token"], token1)
+
+    def test_full_snapshot_is_coherent_at_one_instant(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        info, err = self.t.submit_batch([[1.0, 0.0, 0.0]], ["a"])
+        self.assertIsNone(err)
+        self.t.wait_for_job(info["id"], timeout=10)
+        snap = self.t.state_snapshot()
+        # The model reading and the job record describe the same update.
+        self.assertEqual(snap["model"]["version"],
+                         snap["batches"][-1]["table_version"])
+        self.assertEqual(snap["batches"][-1]["status"], "done")
+        self.assertEqual(snap["stats"]["param_updates_applied"], 1)
+
+    def test_concurrent_refreshes_share_one_reading(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        # Prime nothing: every thread asks for the current model at once.
+        token = self.t._model.token
+        barrier = threading.Barrier(6)
+        calls = {"n": 0}
+        orig = self.t._build_model_reading
+
+        def counting_reading(state):
+            calls["n"] += 1
+            time.sleep(0.15)  # widen the window for the other threads
+            return orig(state)
+
+        results: list[dict] = []
+
+        def worker() -> None:
+            barrier.wait()
+            results.append(self.t.state_snapshot())
+
+        with mock.patch.object(
+            self.t, "_build_model_reading", side_effect=counting_reading
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=20)
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(len(results), 6)
+        self.assertTrue(all(r["model_token"] == token for r in results))
+        self.assertTrue(all(not r["model_reused"] for r in results))
+        # All clients received identical parameter readings.
+        first_w = results[0]["model"]["weight_matrix"]
+        for r in results[1:]:
+            self.assertEqual(r["model"]["weight_matrix"], first_w)
+        # The cached reading is retained for subsequent hits.
+        hit = self.t.state_snapshot(client_token=token)
+        self.assertTrue(hit["model_reused"])
+
+    def test_cache_holds_only_the_latest_model(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        first = self.t.state_snapshot()
+        self.assertEqual(self.t._reading_cache._token, first["model_token"])
+        previous_token = first["model_token"]
+
+        for round_idx in range(5):
+            info, err = self.t.submit_batch([[0.5, 0.5, 0.5]], ["b"])
+            self.assertIsNone(err)
+            self.t.wait_for_job(info["id"], timeout=10)
+            # The model replacement evicts the cached reading immediately,
+            # so stale generations never linger in the cache.
+            self.assertIsNone(self.t._reading_cache._reading)
+            snap = self.t.state_snapshot()
+            # Exactly one slot, always describing the model now in effect.
+            self.assertEqual(self.t._reading_cache._token,
+                             self.t._model.token)
+            self.assertEqual(self.t._reading_cache._reading["token"],
+                             self.t._model.token)
+            self.assertEqual(snap["model_token"], self.t._model.token)
+            # The previous generation is not retrievable as a cache hit.
+            stale = self.t.state_snapshot(client_token=previous_token)
+            self.assertFalse(stale["model_reused"])
+            self.assertIn("model", stale)
+            # Serving the stale-marker request did not install a second slot.
+            self.assertEqual(self.t._reading_cache._token,
+                             self.t._model.token)
+            previous_token = self.t._model.token
+
+        self.assertEqual(self.t._generation, 6)
+
+    def test_training_and_swap_proceed_while_reading_is_generated(self) -> None:
+        self.t = make_trainer(default_delay_ms=0.0)
+        token_before = self.t._model.token
+        orig = self.t._build_model_reading
+        submitted = threading.Event()
+
+        def slow_reading(state):
+            # While this runs, both a swap and a batch must be acceptable.
+            # Submit only on the first generation; later calls are retries
+            # against the already-replaced model and must converge.
+            if not submitted.is_set():
+                submitted.set()
+                swap, serr = self.t.submit_swap(["a", "b", "c", "d"])
+                self.assertIsNone(serr)
+                batch, berr = self.t.submit_batch(
+                    [[0.2, 0.3, 0.4]], ["d"]
+                )
+                self.assertIsNone(berr)
+            out = orig(state)
+            time.sleep(0.1)
+            return out
+
+        with mock.patch.object(
+            self.t, "_build_model_reading", side_effect=slow_reading
+        ):
+            snap = self.t.state_snapshot(client_token="stale:1")
+
+        # The reading built for the old model must have been discarded: the
+        # returned snapshot matches whatever model is in effect at return.
+        self.t.wait_until_idle(timeout=15)
+        self.assertFalse(snap["model_reused"])
+        current_token = self.t._model.token
+        self.assertEqual(snap["model_token"], current_token)
+        self.assertNotEqual(current_token, token_before)
+        self.assertEqual(self.t._model.classes,
+                         ("a", "b", "c", "d"))
+        # The queued batch executed exactly once against the new table.
+        self.assertEqual(
+            self.t.state_snapshot(client_token=current_token)["stats"][
+                "param_updates_applied"
+            ],
+            1,
+        )
+        # Cache never accumulated entries; only the latest token is cached.
+        self.assertEqual(self.t._reading_cache._token, current_token)
+
+    def test_stale_marker_after_restart_never_matches(self) -> None:
+        t1 = make_trainer(default_delay_ms=0.0)
+        try:
+            token = t1.state_snapshot()["model_token"]
+            self.assertTrue(token)
+        finally:
+            t1.stop()
+
+        # A brand-new trainer simulates the process restart: new server id.
+        self.t = make_trainer(default_delay_ms=0.0)
+        self.assertNotEqual(self.t._server_id, token.split(":", 1)[0])
+        snap = self.t.state_snapshot(client_token=token)
+        self.assertFalse(snap["model_reused"])
+        self.assertIn("model", snap)
+        self.assertNotEqual(snap["model_token"], token)
+        # The new server's own marker hits normally.
+        hit = self.t.state_snapshot(client_token=snap["model_token"])
+        self.assertTrue(hit["model_reused"])
+
+
+class ApiTokenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from app import create_app  # noqa: WPS433
+
+        cls.app = create_app(
+            TrainerConfig(
+                feature_dim=3,
+                initial_classes=("a", "b", "c"),
+                default_delay_ms=10.0,
+            )
+        )
+        cls.client = cls.app.test_client()
+        cls.trainer = cls.app.extensions["trainer"]
+
+    def tearDown(self) -> None:
+        self.trainer.wait_until_idle(timeout=10)
+
+    def test_full_then_incremental_then_full_after_update(self) -> None:
+        r = self.client.get("/api/state")
+        self.assertEqual(r.status_code, 200)
+        full = r.get_json()
+        self.assertIn("model", full)
+        token = full["model_token"]
+
+        r = self.client.get("/api/state?model_token=" + token)
+        hit = r.get_json()
+        self.assertTrue(hit["model_reused"])
+        self.assertNotIn("model", hit)
+
+        # Header form is accepted as well.
+        r = self.client.get("/api/state", headers={"X-Model-Token": token})
+        self.assertTrue(r.get_json()["model_reused"])
+
+        r = self.client.post(
+            "/api/batches",
+            json={"features": [[0.1, 0.2, 0.3]], "labels": ["a"],
+                  "delay_ms": 0},
+        )
+        self.assertEqual(r.status_code, 202)
+        self.trainer.wait_until_idle(timeout=10)
+
+        r = self.client.get("/api/state?model_token=" + token)
+        refreshed = r.get_json()
+        self.assertFalse(refreshed["model_reused"])
+        self.assertIn("model", refreshed)
+        self.assertEqual(refreshed["model"]["token"],
+                         refreshed["model_token"])
+
+    def test_garbage_token_is_ignored(self) -> None:
+        r = self.client.get("/api/state?model_token=not-a-real-marker")
+        data = r.get_json()
+        self.assertFalse(data["model_reused"])
+        self.assertIn("model", data)
 
 
 if __name__ == "__main__":

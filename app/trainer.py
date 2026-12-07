@@ -26,6 +26,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
@@ -49,6 +50,11 @@ class ModelState:
     VW: np.ndarray  # (num_classes, feature_dim), momentum buffer for W
     Vb: np.ndarray  # (num_classes,), momentum buffer for b
     feature_dim: int
+    # Opaque change marker: ``<server_id>:<generation>``.  The server id is
+    # random per process, so markers issued before a restart never match.
+    # The generation advances on every model replacement (training update or
+    # an applied table swap).
+    token: str = ""
 
     @property
     def num_classes(self) -> int:
@@ -164,6 +170,118 @@ def _r(value: float, digits: int = 8) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Model-reading cache
+# ---------------------------------------------------------------------------
+
+
+class _ReadingCache:
+    """Single-entry, single-flight cache of the *expensive* model reading.
+
+    The reading is the JSON-ready part of the state that requires walking
+    every parameter array (weight/momentum matrices, biases, norms): it is
+    comparatively expensive to compute and large to transmit, while the
+    queue/job sections are cheap and change much more often.
+
+    Invariants
+    ----------
+    * At most one entry is retained, keyed by the model change marker
+      (``token``).  When the model is replaced the stale entry is dropped and
+      replaced, so the cache never grows with the number of training rounds.
+    * Concurrent requests for the same token share exactly one generated
+      reading: the first request becomes the producer, the rest wait on a
+      condition and reuse the result.
+    * Generation happens outside the trainer's main lock, so training and
+      table swaps remain acceptable and take effect while a reading is being
+      built.  If the model changes during generation, the producer simply
+      discards its work and the caller retries against the new model.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._token: str | None = None
+        self._reading: dict[str, Any] | None = None
+        self._inflight: bool = False
+        self._failed: Exception | None = None
+
+    def take(self, token: str) -> tuple[str, dict[str, Any] | None, bool]:
+        """Return ``(status, reading, should_produce)`` for ``token``.
+
+        ``status`` is ``"hit"`` with a ready reading, ``"wait"`` when another
+        thread is producing the reading for this token, or ``"produce"`` when
+        the caller must generate it (the caller then owns production and must
+        call :meth:`publish` exactly once).
+        """
+
+        with self._cond:
+            if self._token == token and self._reading is not None:
+                return "hit", self._reading, False
+            if self._token == token and self._inflight:
+                return "wait", None, False
+            # Stale or first request for this token: this thread produces.
+            self._token = token
+            self._reading = None
+            self._inflight = True
+            self._failed = None
+            self._cond.notify_all()
+            return "produce", None, True
+
+    def wait_for(self, token: str) -> tuple[str, dict[str, Any] | None]:
+        """Block until a reading for ``token`` is ready, then return it.
+
+        Returns ``("hit", reading)``, ``("evicted", None)`` if production for
+        this token was superseded by a newer model before it finished, or
+        ``("failed", None)`` if the producer raised; callers retry in both
+        non-hit cases.
+        """
+
+        with self._cond:
+            while (
+                self._token == token
+                and self._inflight
+                and self._reading is None
+                and self._failed is None
+            ):
+                self._cond.wait(timeout=1.0)
+            if self._token == token and self._reading is not None:
+                return "hit", self._reading
+            if self._token == token and self._failed is not None:
+                # Let the next request for this token retry production.
+                self._inflight = False
+                self._failed = None
+                return "failed", None
+            return "evicted", None
+
+    def publish(self, token: str, reading: dict[str, Any]) -> None:
+        with self._cond:
+            if self._token != token:
+                # A newer model already superseded this generation; drop the
+                # work rather than caching a stale reading.
+                return
+            self._reading = reading
+            self._inflight = False
+            self._failed = None
+            self._cond.notify_all()
+
+    def fail(self, token: str, exc: Exception) -> None:
+        with self._cond:
+            if self._token != token:
+                return
+            self._failed = exc
+            self._inflight = False
+            self._cond.notify_all()
+
+    def clear(self) -> None:
+        """Drop any cached reading (used when the model is replaced)."""
+
+        with self._cond:
+            self._token = None
+            self._reading = None
+            self._inflight = False
+            self._failed = None
+            self._cond.notify_all()
+
+
+# ---------------------------------------------------------------------------
 # Trainer
 # ---------------------------------------------------------------------------
 
@@ -175,6 +293,12 @@ class Trainer:
         self.config = config or TrainerConfig()
         self._lock = threading.RLock()
         self._queue: queue.Queue[Job | None] = queue.Queue()
+
+        # Random per-process identity: combined with the model generation it
+        # forms the change marker, and guarantees markers die with the process.
+        self._server_id = uuid.uuid4().hex
+        self._generation = 0
+        self._reading_cache = _ReadingCache()
 
         classes = self._validate_table_static(self.config.initial_classes)
         k = len(classes)
@@ -192,6 +316,7 @@ class Trainer:
             VW=np.zeros((k, d), dtype=np.float64),
             Vb=np.zeros((k,), dtype=np.float64),
             feature_dim=d,
+            token=self._next_token(),
         )
 
         # Projection of the class set that pending jobs will see.  The set can
@@ -214,6 +339,17 @@ class Trainer:
             self.start()
 
     # -- lifecycle ---------------------------------------------------------
+
+    def _next_token(self) -> str:
+        """Advance the model generation and return its change marker.
+
+        Caller holds ``_lock``.  The random server prefix makes every marker
+        unique to this process, so markers held by clients before a restart
+        can never match after it.
+        """
+
+        self._generation += 1
+        return f"{self._server_id}:{self._generation}"
 
     def start(self) -> None:
         with self._lock:
@@ -636,7 +772,10 @@ class Trainer:
                 VW=new_VW,
                 Vb=new_Vb,
                 feature_dim=state.feature_dim,
+                token=self._next_token(),
             )
+            # The previous reading no longer describes any in-effect model.
+            self._reading_cache.clear()
             self._update_count += 1
 
             job.status = "done"
@@ -716,7 +855,9 @@ class Trainer:
                 VW=new_VW,
                 Vb=new_Vb,
                 feature_dim=d,
+                token=self._next_token(),
             )
+            self._reading_cache.clear()
             job.status = "done"
             job.finished_mono = time.monotonic()
             job.finished_at = _iso_now()
@@ -777,114 +918,192 @@ class Trainer:
             info = self._jobs.get(job_id)
             return self._copy_info(info) if info else None
 
-    def state_snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            state = self._model
-            classes = list(state.classes)
-            W = state.W
-            b = state.b
-            VW = state.VW
-            Vb = state.Vb
-            class_rows = []
-            for i, name in enumerate(classes):
-                weights = [_r(v, 10) for v in W[i].tolist()]
-                mweights = [_r(v, 10) for v in VW[i].tolist()]
-                class_rows.append(
-                    {
-                        "index": i,
-                        "name": name,
-                        "bias": _r(b[i], 10),
-                        "momentum_bias": _r(Vb[i], 10),
-                        "weights": weights,
-                        "momentum_weights": mweights,
-                        "weight_norm": _r(float(np.linalg.norm(W[i])), 10),
-                        "momentum_norm": _r(float(np.linalg.norm(VW[i])), 10),
-                        "weight_sum": _r(float(np.sum(W[i])), 10),
-                    }
-                )
+    def state_snapshot(
+        self, client_token: str | None = None
+    ) -> dict[str, Any]:
+        """Return a state snapshot, optionally short-circuiting the model read.
 
-            batches = [self._copy_info(i) for i in self._batches]
-            swaps = [self._copy_info(i) for i in self._swaps]
-            pending = []
-            for jid in self._pending:
-                info = self._jobs.get(jid)
-                if info is not None:
-                    pending.append(
-                        {
-                            "id": info["id"],
-                            "kind": info["kind"],
-                            "status": info["status"],
-                            "accepted_at": info["accepted_at"],
-                        }
-                    )
-            current = None
-            if self._current_job_id is not None:
-                info = self._jobs.get(self._current_job_id)
-                if info is not None:
-                    current = {
+        When ``client_token`` matches the change marker of the model currently
+        in effect, the caller already holds that model's parameters, so the
+        expensive reading (matrices/norms) is neither recomputed nor
+        transmitted: only queue/job/status fields are returned, freshly
+        captured under the lock.  Any mismatch -- including every marker
+        issued before a process restart -- yields a complete snapshot in the
+        original format, whose parameters and job statuses were captured at
+        the same instant.
+        """
+
+        # Cheap path: the model the client already holds is still in effect.
+        # Only the lightweight, frequently changing sections are built; no
+        # parameter array is read and no norm is computed.
+        with self._lock:
+            current = self._model
+            if client_token is not None and client_token == current.token:
+                view = self._capture_view_locked()
+                view["model_reused"] = True
+                view["model_token"] = current.token
+                return view
+
+        # Expensive path: share one reading per model generation between all
+        # concurrent requests, and retry if the model moves underneath us.
+        while True:
+            with self._lock:
+                state = self._model
+                token = state.token
+                view = self._capture_view_locked()
+
+            status, reading, should_produce = self._reading_cache.take(token)
+            if status == "wait":
+                waited, cached = self._reading_cache.wait_for(token)
+                if waited == "hit" and cached is not None:
+                    reading = cached
+                else:
+                    # Evicted by a newer model (or a producer failure): retry
+                    # against whatever model is in effect now.
+                    continue
+            elif should_produce:
+                try:
+                    reading = self._build_model_reading(state)
+                    self._reading_cache.publish(token, reading)
+                except Exception as exc:
+                    self._reading_cache.fail(token, exc)
+                    raise
+
+            # Re-check under the lock: parameters and job statuses must
+            # describe the same instant.  If the model was replaced while the
+            # reading was generated, discard this view and loop; the cache
+            # entry for the newer model may already be warm.
+            with self._lock:
+                if self._model is not state:
+                    continue
+                fresh_view = self._capture_view_locked()
+            fresh_view["model"] = reading
+            fresh_view["model_reused"] = False
+            fresh_view["model_token"] = token
+            return fresh_view
+
+    def _build_model_reading(self, state: ModelState) -> dict[str, Any]:
+        """Build the expensive, JSON-ready reading of one immutable model.
+
+        The model object is immutable by convention and this method only
+        reads it, so it safely runs without the trainer lock: training and
+        swap jobs keep being accepted and applied meanwhile.
+        """
+
+        classes = list(state.classes)
+        W = state.W
+        b = state.b
+        VW = state.VW
+        Vb = state.Vb
+        class_rows = []
+        for i, name in enumerate(classes):
+            weights = [_r(v, 10) for v in W[i].tolist()]
+            mweights = [_r(v, 10) for v in VW[i].tolist()]
+            class_rows.append(
+                {
+                    "index": i,
+                    "name": name,
+                    "bias": _r(b[i], 10),
+                    "momentum_bias": _r(Vb[i], 10),
+                    "weights": weights,
+                    "momentum_weights": mweights,
+                    "weight_norm": _r(float(np.linalg.norm(W[i])), 10),
+                    "momentum_norm": _r(float(np.linalg.norm(VW[i])), 10),
+                    "weight_sum": _r(float(np.sum(W[i])), 10),
+                }
+            )
+        return {
+            "token": state.token,
+            "feature_dim": state.feature_dim,
+            "num_classes": len(classes),
+            "classes": classes,
+            "version": state.version,
+            "learning_rate": self.config.learning_rate,
+            "momentum": self.config.momentum,
+            "update_rule": (
+                "V = momentum*V + grad; "
+                "param = param - learning_rate*V"
+            ),
+            "weight_matrix": [
+                [_r(v, 10) for v in row] for row in W.tolist()
+            ],
+            "momentum_matrix": [
+                [_r(v, 10) for v in row] for row in VW.tolist()
+            ],
+            "bias_vector": [_r(v, 10) for v in b.tolist()],
+            "momentum_bias_vector": [_r(v, 10) for v in Vb.tolist()],
+            "class_rows": class_rows,
+        }
+
+    def _capture_view_locked(self) -> dict[str, Any]:
+        """Capture every cheap/non-parameter section while holding ``_lock``.
+
+        All job records, queue state and counters are copied here, so the
+        returned view is coherent with the model observed by the caller at
+        the same lock acquisition.
+        """
+
+        batches = [self._copy_info(i) for i in self._batches]
+        swaps = [self._copy_info(i) for i in self._swaps]
+        pending = []
+        for jid in self._pending:
+            info = self._jobs.get(jid)
+            if info is not None:
+                pending.append(
+                    {
                         "id": info["id"],
                         "kind": info["kind"],
                         "status": info["status"],
-                        "started_at": info["started_at"],
+                        "accepted_at": info["accepted_at"],
                     }
+                )
+        current = None
+        if self._current_job_id is not None:
+            info = self._jobs.get(self._current_job_id)
+            if info is not None:
+                current = {
+                    "id": info["id"],
+                    "kind": info["kind"],
+                    "status": info["status"],
+                    "started_at": info["started_at"],
+                }
 
-            return {
-                "ok": True,
-                "server_time": _iso_now(),
-                "model": {
-                    "feature_dim": state.feature_dim,
-                    "num_classes": len(classes),
-                    "classes": classes,
-                    "version": state.version,
-                    "learning_rate": self.config.learning_rate,
-                    "momentum": self.config.momentum,
-                    "update_rule": (
-                        "V = momentum*V + grad; "
-                        "param = param - learning_rate*V"
-                    ),
-                    "weight_matrix": [
-                        [_r(v, 10) for v in row] for row in W.tolist()
-                    ],
-                    "momentum_matrix": [
-                        [_r(v, 10) for v in row] for row in VW.tolist()
-                    ],
-                    "bias_vector": [_r(v, 10) for v in b.tolist()],
-                    "momentum_bias_vector": [_r(v, 10) for v in Vb.tolist()],
-                    "class_rows": class_rows,
-                },
-                "settings": {
-                    "default_delay_ms": self.config.default_delay_ms,
-                    "max_delay_ms": self.config.max_delay_ms,
-                    "max_classes": self.config.max_classes,
-                    "max_batch_samples": self.config.max_batch_samples,
-                },
-                "worker": {
-                    "idle": self._current_job_id is None and not self._pending,
-                    "busy": self._current_job_id is not None,
-                    "current_job": current,
-                    "pending_count": len(self._pending),
-                    "pending_jobs": pending,
-                },
-                "projection": {
-                    "classes": list(self._projected_classes),
-                    "version": self._projected_version,
-                },
-                "stats": {
-                    "batches_submitted": len(self._batches),
-                    "param_updates_applied": self._update_count,
-                    "swaps_submitted": len(self._swaps),
-                    "swaps_applied": sum(
-                        1 for s in self._swaps if s["status"] == "done"
-                    ),
-                    "swaps_rejected": sum(
-                        1 for s in self._swaps if s["status"] == "rejected"
-                    ),
-                },
-                "batches": batches,
-                "swaps": swaps,
-                "latest_batch": batches[-1] if batches else None,
-                "latest_swap": swaps[-1] if swaps else None,
-            }
+        return {
+            "ok": True,
+            "server_time": _iso_now(),
+            "settings": {
+                "default_delay_ms": self.config.default_delay_ms,
+                "max_delay_ms": self.config.max_delay_ms,
+                "max_classes": self.config.max_classes,
+                "max_batch_samples": self.config.max_batch_samples,
+            },
+            "worker": {
+                "idle": self._current_job_id is None and not self._pending,
+                "busy": self._current_job_id is not None,
+                "current_job": current,
+                "pending_count": len(self._pending),
+                "pending_jobs": pending,
+            },
+            "projection": {
+                "classes": list(self._projected_classes),
+                "version": self._projected_version,
+            },
+            "stats": {
+                "batches_submitted": len(self._batches),
+                "param_updates_applied": self._update_count,
+                "swaps_submitted": len(self._swaps),
+                "swaps_applied": sum(
+                    1 for s in self._swaps if s["status"] == "done"
+                ),
+                "swaps_rejected": sum(
+                    1 for s in self._swaps if s["status"] == "rejected"
+                ),
+            },
+            "batches": batches,
+            "swaps": swaps,
+            "latest_batch": batches[-1] if batches else None,
+            "latest_swap": swaps[-1] if swaps else None,
+        }
 
     def _copy_info(self, info: dict[str, Any]) -> dict[str, Any]:
         """Return a JSON-safe shallow/deep-enough copy while holding the lock."""

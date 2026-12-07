@@ -140,6 +140,7 @@
   <section class="card full">
     <h2>模型状态 · 类别表
       <span class="tag" id="version-tag">v–</span>
+      <span class="tag" id="cache-tag">–</span>
       <span class="spacer"></span>
       <span class="muted" style="font-size:12px" id="rule-text"></span>
     </h2>
@@ -287,6 +288,22 @@
   const $ = (id) => document.getElementById(id);
   let snapshot = null;
   let busy = false;
+
+  // Change marker of the model payload currently rendered.  Sent back with
+  // every poll; while the model is unchanged the server answers without any
+  // parameters/norms (queue/job updates only).  Survives same-tab reloads via
+  // sessionStorage; a server restart changes the marker's prefix, so a stale
+  // marker simply triggers one full refresh.
+  const TOKEN_STORE = "defect-trainer.model-token";
+  function loadToken() {
+    try { return sessionStorage.getItem(TOKEN_STORE) || null; }
+    catch (_e) { return null; }
+  }
+  function saveToken(token) {
+    try { sessionStorage.setItem(TOKEN_STORE, token); }
+    catch (_e) { /* storage unavailable: in-memory snapshot still works */ }
+  }
+  let modelToken = loadToken();
 
   function fmt(v, digits = 6) {
     if (v === null || v === undefined) return "–";
@@ -489,8 +506,17 @@
   }
 
   function render(data) {
+    // A cache-hit response carries no model payload: keep the model already
+    // rendered and refresh only queue/job/status sections.
+    if (data.model) {
+      modelToken = data.model_token || data.model.token || null;
+      if (modelToken) saveToken(modelToken);
+    } else {
+      if (data.model_token) modelToken = data.model_token;
+      data.model = snapshot ? snapshot.model : null;
+    }
     snapshot = data;
-    renderModel(data.model);
+    if (data.model) renderModel(data.model);
     renderBatches(data.batches);
     renderSwaps(data.swaps);
     renderWorker(data.worker, data.stats);
@@ -500,10 +526,15 @@
     $("conn-text").textContent = data.worker.busy
       ? "在线 · 训练中"
       : (data.worker.pending_count ? "在线 · 有排队" : "在线 · 空闲");
+    const hitTag = $("cache-tag");
+    if (hitTag) {
+      hitTag.textContent = data.model_reused ? "状态增量 · 模型未重传" : "完整模型";
+      hitTag.style.color = data.model_reused ? "var(--good)" : "var(--muted)";
+    }
 
     // Update swap form current-table placeholder if it is empty.
     const swapBox = $("swap-classes");
-    if (!swapBox.value.trim()) {
+    if (!swapBox.value.trim() && data.model) {
       swapBox.placeholder = data.model.classes.join(", ") + ", …";
     }
   }
@@ -514,7 +545,10 @@
     if (busy) return;
     busy = true;
     try {
-      const r = await fetch("/api/state", { cache: "no-store" });
+      const url = modelToken
+        ? "/api/state?model_token=" + encodeURIComponent(modelToken)
+        : "/api/state";
+      const r = await fetch(url, { cache: "no-store" });
       if (!r.ok) throw new Error("HTTP " + r.status);
       const data = await r.json();
       $("error-banner").classList.remove("show");

@@ -42,7 +42,15 @@ def create_app(config: TrainerConfig | None = None) -> Flask:
 
     @app.get("/api/state")
     def api_state() -> Any:
-        return jsonify(trainer.state_snapshot())
+        # The web UI echoes the change marker of the last model it received.
+        # A matching marker lets the trainer skip the model reading entirely
+        # and answer with queue/job status only.  No marker (or any marker a
+        # restarted/new server does not recognize) yields the full snapshot in
+        # the original format.
+        client_token = request.args.get("model_token")
+        if not client_token:
+            client_token = request.headers.get("X-Model-Token") or None
+        return jsonify(trainer.state_snapshot(client_token=client_token))
 
     @app.get("/api/jobs/<job_id>")
     def api_job(job_id: str) -> Any:
