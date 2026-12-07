@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产线缺陷分类 · 续训控制台</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel2: #1e222b;
+    --line: #2a303c;
+    --text: #e6e8ee;
+    --muted: #9aa3b2;
+    --accent: #5b9dff;
+    --good: #3ecf8e;
+    --warn: #ffb020;
+    --bad: #ff6b6b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    padding: 18px 24px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+    background: linear-gradient(180deg, #181c24, #12151b);
+  }
+  header h1 { margin: 0; font-size: 19px; letter-spacing: .2px; }
+  header .sub { color: var(--muted); font-size: 12.5px; }
+  header .spacer { flex: 1; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .dot.ok { background: var(--good); box-shadow: 0 0 8px var(--good); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+  .dot.busy { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  main { padding: 18px 24px 60px; display: grid; gap: 16px;
+         grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line);
+          border-radius: 10px; overflow: hidden; }
+  .card h2 { margin: 0; padding: 12px 16px; font-size: 14px;
+             border-bottom: 1px solid var(--line); background: var(--panel2);
+             display: flex; align-items: center; gap: 10px; }
+  .card h2 .tag { font: 11px var(--mono); color: var(--muted);
+                  border: 1px solid var(--line); border-radius: 999px;
+                  padding: 1px 8px; }
+  .card h2 .spacer { flex: 1; }
+  .card .body { padding: 14px 16px; }
+  .full { grid-column: 1 / -1; }
+  label { display: block; font-size: 12px; color: var(--muted);
+          margin-bottom: 5px; letter-spacing: .2px; }
+  input, textarea, button { font: inherit; color: var(--text); }
+  input, textarea {
+    width: 100%; background: #10131a; border: 1px solid var(--line);
+    border-radius: 7px; padding: 8px 10px; outline: none;
+  }
+  input:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+  button {
+    background: var(--accent); color: #06101f; border: 0; border-radius: 7px;
+    padding: 8px 14px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: transparent; color: var(--text);
+                 border: 1px solid var(--line); font-weight: 500; }
+  button.ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .row > div { flex: 1 1 160px; }
+  .gap { height: 10px; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .msg { margin-top: 10px; font-size: 12.5px; border-radius: 7px;
+         padding: 8px 10px; display: none; white-space: pre-wrap; }
+  .msg.show { display: block; }
+  .msg.ok { background: rgba(62,207,142,.12); color: var(--good);
+            border: 1px solid rgba(62,207,142,.3); }
+  .msg.err { background: rgba(255,107,107,.12); color: var(--bad);
+             border: 1px solid rgba(255,107,107,.3); }
+  .msg.info { background: rgba(91,157,255,.12); color: var(--accent);
+              border: 1px solid rgba(91,157,255,.3); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px,1fr));
+           gap: 10px; }
+  .stat { background: var(--panel2); border: 1px solid var(--line);
+          border-radius: 8px; padding: 10px 12px; }
+  .stat .k { font-size: 11px; color: var(--muted); letter-spacing: .3px;
+             text-transform: uppercase; }
+  .stat .v { font: 600 20px var(--mono); margin-top: 2px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 9px; border-bottom: 1px solid var(--line);
+           text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px;
+       text-transform: uppercase; letter-spacing: .3px; white-space: nowrap;
+       position: sticky; top: 0; background: var(--panel2); }
+  td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+  .pill { display: inline-block; font: 11px var(--mono); padding: 1px 7px;
+          border-radius: 999px; border: 1px solid var(--line); }
+  .pill.queued, .pill.running { color: var(--warn); border-color: rgba(255,176,32,.45); }
+  .pill.done { color: var(--good); border-color: rgba(62,207,142,.4); }
+  .pill.rejected, .pill.failed { color: var(--bad); border-color: rgba(255,107,107,.4); }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  .wcell { font: 11.5px var(--mono); white-space: nowrap; }
+  .class-name { font-weight: 600; }
+  .new-class { color: var(--good); }
+  .bar { height: 4px; border-radius: 3px; background: #0c0f15; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .section-title { font-size: 12px; color: var(--muted); text-transform: uppercase;
+                   letter-spacing: .5px; margin: 4px 0 8px; }
+  .scroll { max-height: 340px; overflow-y: auto; }
+  .empty { color: var(--muted); padding: 14px; text-align: center; font-size: 12.5px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px;
+        font-size: 12.5px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-family: var(--mono); }
+  .indicator { display: flex; align-items: center; gap: 8px;
+               font-size: 12.5px; color: var(--muted); }
+  .banner { display: none; margin: 0 24px; margin-top: 16px; padding: 10px 14px;
+            border-radius: 8px; font-size: 12.5px;
+            background: rgba(255,176,32,.1); color: var(--warn);
+            border: 1px solid rgba(255,176,32,.3); }
+  .banner.show { display: block; }
+  .flex-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>产线缺陷分类 · 续训控制台</h1>
+  <span class="sub">线性 Softmax + 动量 SGD · 单批串行训练 · 提交时延可设计算延迟</span>
+  <span class="spacer"></span>
+  <span class="indicator"><span id="conn-dot" class="dot bad"></span><span id="conn-text">连接中…</span></span>
+</header>
+
+<div id="error-banner" class="banner"></div>
+
+<main>
+  <!-- ================= Model state ================= -->
+  <section class="card full">
+    <h2>模型状态 · 类别表
+      <span class="tag" id="version-tag">v–</span>
+      <span class="spacer"></span>
+      <span class="muted" style="font-size:12px" id="rule-text"></span>
+    </h2>
+    <div class="body">
+      <div class="stats" style="margin-bottom:14px">
+        <div class="stat"><div class="k">类别数</div><div class="v" id="stat-classes">–</div></div>
+        <div class="stat"><div class="k">已受理训练批</div><div class="v" id="stat-batches">–</div></div>
+        <div class="stat"><div class="k">参数更新次数</div><div class="v" id="stat-updates">–</div></div>
+        <div class="stat"><div class="k">换表 已生效/被拒</div><div class="v" id="stat-swaps">–</div></div>
+        <div class="stat"><div class="k">工作线程</div><div class="v" id="stat-worker" style="font-size:15px">–</div></div>
+      </div>
+      <div class="table-wrap scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th><th>类别</th><th>权重 w</th><th>偏置 b</th>
+              <th class="num">‖w‖</th><th>动量 v_w</th>
+              <th class="num">‖v_w‖</th><th class="num">动量 v_b</th>
+            </tr>
+          </thead>
+          <tbody id="class-rows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= Submit batch ================= -->
+  <section class="card">
+    <h2>提交训练批 <span class="tag">POST /api/batches</span></h2>
+    <div class="body">
+      <label for="batch-features">特征样本（每行一个样本，逗号/空格分隔的数值）</label>
+      <textarea id="batch-features" rows="6" spellcheck="false"
+        placeholder="例如：&#10;0.12, 0.44, 0.31, 0.02, 0.55, 0.18&#10;0.88, 0.10, 0.07, 0.91, 0.22, 0.63"></textarea>
+      <div class="gap"></div>
+      <label for="batch-labels">缺陷名称标注（每个样本一个，逗号或换行分隔；须与样本行数一致）</label>
+      <textarea id="batch-labels" rows="2" spellcheck="false"
+        placeholder="scratch, pit"></textarea>
+      <div class="gap"></div>
+      <div class="row">
+        <div>
+          <label for="batch-delay">模拟计算延迟 (ms)</label>
+          <input id="batch-delay" type="number" min="0" step="50" value="800">
+        </div>
+        <div style="flex:1 1 220px">
+          <label for="batch-note">备注（可选）</label>
+          <input id="batch-note" type="text" placeholder="例如：新增划痕样本">
+        </div>
+        <div style="flex:0 1 auto">
+          <button class="ghost" id="gen-batch" type="button">随机示例批</button>
+        </div>
+        <div style="flex:0 1 auto">
+          <button id="submit-batch" type="button">提交训练批</button>
+        </div>
+      </div>
+      <div class="hint" id="label-hint">可用标注：–</div>
+      <div class="msg" id="batch-msg"></div>
+    </div>
+  </section>
+
+  <!-- ================= Swap class table ================= -->
+  <section class="card">
+    <h2>换类别表 <span class="tag">POST /api/swaps</span></h2>
+    <div class="body">
+      <label for="swap-classes">新类别表（逗号分隔；只能增类或调序，旧类按名称保留）</label>
+      <textarea id="swap-classes" rows="2" spellcheck="false"
+        placeholder="scratch, stain, pit, crack, bubble"></textarea>
+      <div class="gap"></div>
+      <div class="row">
+        <div style="flex:0 1 auto">
+          <button class="ghost" id="swap-fill-current" type="button">填入当前表</button>
+        </div>
+        <div style="flex:0 1 auto">
+          <button class="ghost" id="swap-reorder" type="button">倒序调序演示</button>
+        </div>
+        <div style="flex:1 1 auto"></div>
+        <div style="flex:0 1 auto">
+          <button id="submit-swap" type="button">排队换表</button>
+        </div>
+      </div>
+      <div class="hint">
+        训练进行中提交的换表会排队，等当前训练批完整结束后再生效。非法表（删类/改名/重复/空表）将被直接拒绝，模型状态保持不变。
+      </div>
+      <div class="msg" id="swap-msg"></div>
+      <div class="gap"></div>
+      <div class="kv">
+        <span class="k">当前生效表版本</span><span class="v" id="swap-cur-version">–</span>
+        <span class="k">已排队投影版本</span><span class="v" id="swap-proj-version">–</span>
+        <span class="k">待执行任务</span><span class="v" id="swap-pending">–</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= Batch log ================= -->
+  <section class="card full">
+    <h2>训练批记录 <span class="tag" id="batch-count-tag">0</span>
+      <span class="spacer"></span>
+      <span class="muted" style="font-size:11.5px">每批显示其更新时所用的类别表版本</span>
+    </h2>
+    <div class="body" style="padding:0">
+      <div class="table-wrap scroll" style="max-height:380px">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th><th>状态</th><th>样本</th><th>标注分布</th>
+              <th>表版本</th><th>所用类别表</th>
+              <th class="num">排队 ms</th><th class="num">训练 ms</th>
+              <th class="num">其中计算 ms</th><th class="num">loss</th>
+              <th class="num">‖grad‖</th><th>完成时间</th>
+            </tr>
+          </thead>
+          <tbody id="batch-rows"><tr><td colspan="12" class="empty">暂无训练批</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= Swap log ================= -->
+  <section class="card full">
+    <h2>换表记录 <span class="tag" id="swap-count-tag">0</span>
+      <span class="spacer"></span>
+      <span class="muted" style="font-size:11.5px">耗时自任务开始执行至整表+模型原子切换完成</span>
+    </h2>
+    <div class="body" style="padding:0">
+      <div class="table-wrap scroll" style="max-height:300px">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th><th>状态</th><th>版本</th><th>新表</th>
+              <th>新增类</th><th>调序</th>
+              <th class="num">排队 ms</th><th class="num">换表 ms</th>
+              <th class="num">切换 ms</th><th>说明</th>
+            </tr>
+          </thead>
+          <tbody id="swap-rows"><tr><td colspan="10" class="empty">暂无换表</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  let snapshot = null;
+  let busy = false;
+
+  function fmt(v, digits = 6) {
+    if (v === null || v === undefined) return "–";
+    if (typeof v === "number") {
+      if (Number.isNaN(v)) return "NaN";
+      if (!Number.isFinite(v)) return v > 0 ? "∞" : "-∞";
+      if (Number.isInteger(v)) return String(v);
+      return v.toFixed(digits).replace(/\.?0+$/, "") || "0";
+    }
+    return String(v);
+  }
+
+  function fmtMs(v) {
+    if (v === null || v === undefined) return "–";
+    return fmt(v, 1);
+  }
+
+  function shortTime(iso) {
+    if (!iso) return "–";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = (n, w = 2) => String(n).padStart(w, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  }
+
+  function cell(text, cls) {
+    const td = document.createElement("td");
+    if (cls) td.className = cls;
+    td.textContent = text;
+    return td;
+  }
+
+  function setMsg(el, kind, text) {
+    el.className = "msg show " + kind;
+    el.textContent = text;
+  }
+
+  function clearMsg(el) {
+    el.className = "msg";
+    el.textContent = "";
+  }
+
+  // ---------- rendering ----------
+
+  function renderModel(model) {
+    $("version-tag").textContent = "v" + model.version;
+    $("rule-text").textContent = model.update_rule +
+      `  (lr=${fmt(model.learning_rate)}, momentum=${fmt(model.momentum)})`;
+    $("stat-classes").textContent = model.num_classes;
+    $("label-hint").textContent = "可用标注：" + model.classes.join(" · ");
+
+    const tbody = $("class-rows");
+    tbody.replaceChildren();
+    for (const row of model.class_rows) {
+      const tr = document.createElement("tr");
+      tr.appendChild(cell(String(row.index), "num muted"));
+
+      const nameTd = document.createElement("td");
+      const span = document.createElement("span");
+      span.className = "class-name" + (row.weight_norm === 0 && row.momentum_norm === 0 ? " new-class" : "");
+      span.textContent = row.name;
+      nameTd.appendChild(span);
+      if (row.weight_norm === 0 && row.momentum_norm === 0) {
+        const badge = document.createElement("span");
+        badge.className = "pill queued";
+        badge.style.marginLeft = "6px";
+        badge.textContent = "新类/零初始化";
+        nameTd.appendChild(badge);
+      }
+      tr.appendChild(nameTd);
+
+      tr.appendChild(cell("[" + row.weights.map(v => fmt(v, 6)).join(", ") + "]", "wcell"));
+      tr.appendChild(cell(fmt(row.bias, 8), "num"));
+      tr.appendChild(cell(fmt(row.weight_norm, 6), "num"));
+      tr.appendChild(cell("[" + row.momentum_weights.map(v => fmt(v, 6)).join(", ") + "]", "wcell"));
+      tr.appendChild(cell(fmt(row.momentum_norm, 6), "num"));
+      tr.appendChild(cell(fmt(row.momentum_bias, 8), "num"));
+      tbody.appendChild(tr);
+    }
+    if (!model.class_rows.length) {
+      const tr = document.createElement("tr");
+      const td = cell("暂无类别", "empty");
+      td.colSpan = 8;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function statusPill(status) {
+    const p = document.createElement("span");
+    p.className = "pill " + status;
+    p.textContent = status;
+    return p;
+  }
+
+  function renderBatches(batches) {
+    $("batch-count-tag").textContent = String(batches.length);
+    const tbody = $("batch-rows");
+    tbody.replaceChildren();
+    if (!batches.length) {
+      const tr = document.createElement("tr");
+      const td = cell("暂无训练批", "empty");
+      td.colSpan = 12;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const b of batches.slice().reverse()) {
+      const tr = document.createElement("tr");
+      tr.appendChild(cell(b.id, "mono"));
+      const st = document.createElement("td");
+      st.appendChild(statusPill(b.status));
+      if (b.error) {
+        const e = document.createElement("div");
+        e.className = "muted";
+        e.style.fontSize = "11px";
+        e.textContent = b.error;
+        st.appendChild(e);
+      }
+      tr.appendChild(st);
+      tr.appendChild(cell(String(b.n_samples), "num"));
+      tr.appendChild(cell(
+        Object.entries(b.label_counts || {}).map(([k, v]) => `${k}:${v}`).join("  "),
+        "mono"
+      ));
+      const vTd = document.createElement("td");
+      vTd.appendChild(cell(b.table_version == null ? "–" : "v" + b.table_version, "mono"));
+      tr.appendChild(vTd);
+      tr.appendChild(cell(
+        b.table_classes ? b.table_classes.join(", ") : "–",
+        "muted"
+      ));
+      tr.appendChild(cell(fmtMs(b.queue_wait_ms), "num"));
+      tr.appendChild(cell(fmtMs(b.train_ms), "num"));
+      tr.appendChild(cell(fmtMs(b.compute_ms), "num"));
+      tr.appendChild(cell(b.loss == null ? "–" : fmt(b.loss, 8), "num"));
+      tr.appendChild(cell(b.grad_norm == null ? "–" : fmt(b.grad_norm, 8), "num"));
+      tr.appendChild(cell(shortTime(b.finished_at), "mono muted"));
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderSwaps(swaps) {
+    $("swap-count-tag").textContent = String(swaps.length);
+    const tbody = $("swap-rows");
+    tbody.replaceChildren();
+    if (!swaps.length) {
+      const tr = document.createElement("tr");
+      const td = cell("暂无换表", "empty");
+      td.colSpan = 10;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const s of swaps.slice().reverse()) {
+      const tr = document.createElement("tr");
+      tr.appendChild(cell(s.id, "mono"));
+      const st = document.createElement("td");
+      st.appendChild(statusPill(s.status));
+      tr.appendChild(st);
+      tr.appendChild(cell(
+        s.old_version == null && s.new_version == null
+          ? "–"
+          : `v${s.old_version ?? "?"} → ${s.new_version == null ? "未变" : "v" + s.new_version}`,
+        "mono"
+      ));
+      tr.appendChild(cell(s.requested_classes ? s.requested_classes.join(", ") : "–", "muted"));
+      tr.appendChild(cell(s.added_classes && s.added_classes.length ? s.added_classes.join(", ") : "–", "new-class"));
+      tr.appendChild(cell(s.reordered ? "是" : "–"));
+      tr.appendChild(cell(fmtMs(s.queue_wait_ms), "num"));
+      tr.appendChild(cell(fmtMs(s.swap_ms), "num"));
+      tr.appendChild(cell(fmtMs(s.apply_ms), "num"));
+      tr.appendChild(cell(s.error || (s.model_unchanged ? "模型未改动" : ""), s.error ? "muted" : "muted"));
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderWorker(worker, stats) {
+    $("stat-batches").textContent = stats.batches_submitted;
+    $("stat-updates").textContent = stats.param_updates_applied;
+    $("stat-swaps").textContent = `${stats.swaps_applied}/${stats.swaps_rejected}`;
+
+    const el = $("stat-worker");
+    if (worker.busy && worker.current_job) {
+      el.textContent = `训练中 ${worker.current_job.id}`;
+      el.style.color = "var(--warn)";
+    } else if (worker.pending_count > 0) {
+      el.textContent = `排队 ${worker.pending_count} 项`;
+      el.style.color = "var(--warn)";
+    } else {
+      el.textContent = "空闲";
+      el.style.color = "var(--good)";
+    }
+    $("swap-cur-version").textContent = "v" + snapshot.model.version;
+    $("swap-proj-version").textContent = "v" + snapshot.projection.version +
+      " (" + snapshot.projection.classes.join(", ") + ")";
+    $("swap-pending").textContent = worker.pending_count === 0
+      ? "无"
+      : worker.pending_jobs.map(j => `${j.id}(${j.kind})`).join(", ");
+  }
+
+  function render(data) {
+    snapshot = data;
+    renderModel(data.model);
+    renderBatches(data.batches);
+    renderSwaps(data.swaps);
+    renderWorker(data.worker, data.stats);
+
+    const dot = $("conn-dot");
+    dot.className = "dot " + (data.worker.busy ? "busy" : "ok");
+    $("conn-text").textContent = data.worker.busy
+      ? "在线 · 训练中"
+      : (data.worker.pending_count ? "在线 · 有排队" : "在线 · 空闲");
+
+    // Update swap form current-table placeholder if it is empty.
+    const swapBox = $("swap-classes");
+    if (!swapBox.value.trim()) {
+      swapBox.placeholder = data.model.classes.join(", ") + ", …";
+    }
+  }
+
+  // ---------- polling ----------
+
+  async function poll() {
+    if (busy) return;
+    busy = true;
+    try {
+      const r = await fetch("/api/state", { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json();
+      $("error-banner").classList.remove("show");
+      render(data);
+    } catch (err) {
+      $("conn-dot").className = "dot bad";
+      $("conn-text").textContent = "离线";
+      const banner = $("error-banner");
+      banner.textContent = "无法获取状态：" + err.message + "（将持续重试）";
+      banner.classList.add("show");
+    } finally {
+      busy = false;
+    }
+  }
+  poll();
+  setInterval(poll, 700);
+
+  // ---------- batch submit ----------
+
+  function parseFeatures(text) {
+    const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const rows = lines.map(line => {
+      const parts = line.split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
+      const nums = parts.map(Number);
+      if (nums.some(n => !Number.isFinite(n))) throw new Error("特征行包含非数值：" + line);
+      return nums;
+    });
+    if (!rows.length) throw new Error("请至少输入一行特征样本");
+    const dim = rows[0].length;
+    if (rows.some(r => r.length !== dim)) throw new Error("各样本特征维数不一致");
+    return rows;
+  }
+
+  function parseLabels(text) {
+    const parts = text.split(/[,\r\n]+/).map(s => s.trim()).filter(Boolean);
+    if (!parts.length) throw new Error("请填写标注");
+    return parts;
+  }
+
+  function randomBatch() {
+    const classes = snapshot ? snapshot.model.classes : [];
+    const dim = snapshot ? snapshot.model.feature_dim : 6;
+    const n = Math.min(8, Math.max(2, classes.length + 2));
+    const rows = [];
+    const labels = [];
+    for (let i = 0; i < n; i++) {
+      const row = [];
+      for (let j = 0; j < dim; j++) row.push((Math.random() * 2 - 1).toFixed(3));
+      rows.push(row.join(", "));
+      labels.push(classes[Math.floor(Math.random() * classes.length)] || "scratch");
+    }
+    $("batch-features").value = rows.join("\n");
+    $("batch-labels").value = labels.join(", ");
+    $("batch-note").value = "随机示例批";
+    clearMsg($("batch-msg"));
+  }
+
+  async function submitBatch() {
+    const msg = $("batch-msg");
+    const btn = $("submit-batch");
+    let features, labels;
+    try {
+      features = parseFeatures($("batch-features").value);
+      labels = parseLabels($("batch-labels").value);
+    } catch (err) {
+      setMsg(msg, "err", err.message);
+      return;
+    }
+    if (labels.length !== features.length) {
+      setMsg(msg, "err", `标注数 ${labels.length} 与样本数 ${features.length} 不一致`);
+      return;
+    }
+    const rawDelay = $("batch-delay").value.trim();
+    const body = {
+      features,
+      labels,
+      note: $("batch-note").value.trim() || null,
+      delay_ms: rawDelay === "" ? null : Number(rawDelay),
+    };
+    btn.disabled = true;
+    try {
+      const r = await fetch("/api/batches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) {
+        setMsg(msg, "err", "提交被拒：" + (data.error || "HTTP " + r.status));
+      } else {
+        const j = data.job;
+        setMsg(msg, "ok",
+          `已受理 ${j.id} · ${j.n_samples} 个样本 · 队列位次 ${j.queue_position ?? 0}` +
+          ` · 受理时投影版本 v${j.projected_table_version}`);
+      }
+    } catch (err) {
+      setMsg(msg, "err", "网络错误：" + err.message);
+    } finally {
+      btn.disabled = false;
+      poll();
+    }
+  }
+
+  // ---------- swap submit ----------
+
+  async function submitSwap() {
+    const msg = $("swap-msg");
+    const raw = $("swap-classes").value.trim();
+    if (!raw) {
+      setMsg(msg, "err", "请填写新类别表");
+      return;
+    }
+    const classes = raw.split(/[,\r\n]+/).map(s => s.trim()).filter(Boolean);
+    const btn = $("submit-swap");
+    btn.disabled = true;
+    try {
+      const r = await fetch("/api/swaps", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ classes }),
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) {
+        setMsg(msg, "err",
+          "换表被拒（模型保持不变）：" + (data.error || "HTTP " + r.status));
+      } else {
+        const j = data.job;
+        const extra = j.added_classes && j.added_classes.length
+          ? " · 新增类：" + j.added_classes.join(", ")
+          : "";
+        setMsg(msg, "ok",
+          `已排队 ${j.id} · 目标 v${j.projected_table_version}${extra}` +
+          ` · ${j.queue_position ?? 0} 个任务在其之前`);
+      }
+    } catch (err) {
+      setMsg(msg, "err", "网络错误：" + err.message);
+    } finally {
+      btn.disabled = false;
+      poll();
+    }
+  }
+
+  // ---------- wiring ----------
+
+  $("gen-batch").addEventListener("click", randomBatch);
+  $("submit-batch").addEventListener("click", submitBatch);
+  $("submit-swap").addEventListener("click", submitSwap);
+  $("swap-fill-current").addEventListener("click", () => {
+    if (!snapshot) return;
+    $("swap-classes").value = snapshot.model.classes.join(", ");
+    clearMsg($("swap-msg"));
+  });
+  $("swap-reorder").addEventListener("click", () => {
+    if (!snapshot) return;
+    $("swap-classes").value = snapshot.model.classes.slice().reverse().join(", ");
+    clearMsg($("swap-msg"));
+  });
+})();
+</script>
+</body>
+</html>

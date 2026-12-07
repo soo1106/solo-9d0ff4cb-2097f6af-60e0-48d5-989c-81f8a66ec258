@@ -1,0 +1,29 @@
+services:
+  defect-trainer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: defect-trainer:local
+    container_name: defect-trainer
+    ports:
+      - "8000:8000"
+    environment:
+      FEATURE_DIM: "6"
+      INITIAL_CLASSES: "scratch,stain,pit,crack"
+      LEARNING_RATE: "0.1"
+      MOMENTUM: "0.9"
+      DEFAULT_DELAY_MS: "800"
+      MAX_DELAY_MS: "30000"
+      MAX_CLASSES: "512"
+      MAX_BATCH_SAMPLES: "2048"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
